@@ -1,4 +1,4 @@
-//! Eight-Bit Joe — playable town slice (Rust/Macroquad).
+//! Eight-Bit Joe — playable town and wagon mystery prototype (Rust/Macroquad).
 //!
 //! A compact explorable town: paths, buildings, and props drawn with simple
 //! colored placeholder geometry, with arrow-key Joe movement using the
@@ -7,7 +7,14 @@
 //! No town monsters are spawned. Existing sprite assets are left untouched;
 //! the original swarm/fireball helpers are kept below only as inert code.
 
+mod backpack;
+mod combat;
+mod world;
+
+use backpack::Backpack;
+use combat::CombatEncounter;
 use macroquad::prelude::*;
+use world::World;
 
 // ---------------------------------------------------------------------------
 // World / screen settings
@@ -71,8 +78,17 @@ struct Rect {
 }
 
 impl Rect {
-    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
+    }
+
+    fn center(&self) -> Vec2 {
+        vec2(self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    fn move_center_to(&mut self, point: Vec2) {
+        self.x = point.x - self.w / 2.0;
+        self.y = point.y - self.h / 2.0;
     }
 
     fn right(&self) -> f32 {
@@ -104,23 +120,16 @@ struct JoeAssets {
 
 impl JoeAssets {
     fn load() -> Self {
+        let sprite = |bytes: &[u8]| {
+            let texture = Texture2D::from_file_with_format(bytes, None);
+            texture.set_filter(FilterMode::Nearest);
+            texture
+        };
         Self {
-            back_left: Texture2D::from_file_with_format(
-                include_bytes!("../assets/character/8BitJoe_BackLeft.png"),
-                None,
-            ),
-            back_right: Texture2D::from_file_with_format(
-                include_bytes!("../assets/character/8BitJoe_BackRight.png"),
-                None,
-            ),
-            front_left: Texture2D::from_file_with_format(
-                include_bytes!("../assets/character/8BitJoe_FrontLeft.png"),
-                None,
-            ),
-            front_right: Texture2D::from_file_with_format(
-                include_bytes!("../assets/character/8BitJoe_FrontRight.png"),
-                None,
-            ),
+            back_left: sprite(include_bytes!("../assets/character/8BitJoe_BackLeft.png")),
+            back_right: sprite(include_bytes!("../assets/character/8BitJoe_BackRight.png")),
+            front_left: sprite(include_bytes!("../assets/character/8BitJoe_FrontLeft.png")),
+            front_right: sprite(include_bytes!("../assets/character/8BitJoe_FrontRight.png")),
         }
     }
 }
@@ -146,6 +155,7 @@ struct Controls {
 }
 
 impl Controls {
+    #[cfg(test)]
     fn from_keys(keys: &[KeyCode]) -> Self {
         Self {
             up: keys.contains(&KeyCode::Up),
@@ -161,7 +171,7 @@ impl Controls {
 // ---------------------------------------------------------------------------
 
 struct CharacterJoe {
-    // World position as top-left corner of the sprite rect.
+    // Original unscaled bounds for movement, collision and interactions.
     rect: Rect,
     facing: JoeFacing,
     assets: JoeAssets,
@@ -181,10 +191,6 @@ impl CharacterJoe {
             facing: JoeFacing::FrontRight,
             assets,
         }
-    }
-
-    fn center(&self) -> Vec2 {
-        vec2(self.rect.x + self.rect.w / 2.0, self.rect.y + self.rect.h / 2.0)
     }
 
     fn update_facing(&mut self, controls: Controls) {
@@ -226,13 +232,15 @@ impl CharacterJoe {
             JoeFacing::FrontRight => &self.assets.front_right,
         };
 
+        // Scale only the artwork, anchored at Joe's feet.
+        let size = vec2(self.rect.w, self.rect.h) * 1.4;
         draw_texture_ex(
             tex,
-            self.rect.x,
-            self.rect.y,
+            (self.rect.center().x - size.x / 2.0).clamp(0.0, WORLD_W - size.x),
+            (self.rect.bottom() - size.y).max(0.0),
             WHITE,
             DrawTextureParams {
-                dest_size: Some(vec2(self.rect.w, self.rect.h)),
+                dest_size: Some(size),
                 ..Default::default()
             },
         );
@@ -311,6 +319,7 @@ struct Town {
     buildings: Vec<Building>,
     props: Vec<Prop>,
     pond: Rect,
+    pearl_found: bool,
     /// Solid collision rects (buildings, props, pond).
     obstacles: Vec<Rect>,
     spawn: Vec2,
@@ -427,9 +436,46 @@ impl Town {
             buildings,
             props,
             pond,
+            pearl_found: false,
             obstacles,
             spawn,
         }
+    }
+
+    fn near_pond(&self, joe: &Rect) -> bool {
+        const REACH: f32 = 36.0;
+        let p = self.pond;
+        Rect::new(p.x - REACH, p.y - REACH, p.w + 2.0 * REACH, p.h + 2.0 * REACH)
+            .overlaps(joe)
+    }
+
+    fn fish(&mut self, joe: &Rect, bag: &Backpack) {
+        if self.near_pond(joe) && bag.linked() {
+            self.pearl_found = true;
+        }
+    }
+
+    fn pond_hint(&self, joe: &Rect, bag: &Backpack) -> (&'static str, &'static str) {
+        if self.pearl_found {
+            ("Pearl found!", "You found the pond pearl!")
+        } else if !bag.linked() {
+            ("Pond: locked", "Separate: link Hook + Line in the backpack to fish.")
+        } else if !self.near_pond(joe) {
+            ("Pond: ready", "Linked! Walk to the pond on the right and press E to fish.")
+        } else {
+            ("E: Fish", "Linked! Press E to fish here.")
+        }
+    }
+
+    fn draw_pond_hint(&self, joe: &Rect, bag: &Backpack) {
+        let p = self.pond;
+        if self.pearl_found {
+            draw_rectangle(p.x + 61.0, p.y + 10.0, 18.0, 18.0, GOLD);
+            draw_rectangle(p.x + 64.0, p.y + 13.0, 12.0, 12.0, WHITE);
+        }
+        let label = self.pond_hint(joe, bag).0;
+        let width = measure_text(label, None, 22, 1.0).width;
+        draw_text(label, p.x + (p.w - width) / 2.0, p.y + 56.0, 22.0, WHITE);
     }
 
     fn draw(&self) {
@@ -573,7 +619,7 @@ impl Monster {
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "8-Bit Joe — Town".to_owned(),
+        window_title: "8-Bit Joe — Wagon Stop (prototype)".to_owned(),
         window_width: SCREEN_WIDTH,
         window_height: SCREEN_HEIGHT,
         window_resizable: false,
@@ -585,35 +631,60 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     let jo_assets = JoeAssets::load();
-    let town = Town::new();
-    let mut jo = CharacterJoe::new(jo_assets, town.spawn);
+    let mut world = World::new();
+    let mut jo = CharacterJoe::new(jo_assets, world.town.spawn);
+    let mut bag = Backpack::new();
+    let mut bag_open = false;
+    let mut encounter: Option<CombatEncounter> = None;
 
     loop {
         if is_key_pressed(KeyCode::Q) || is_key_pressed(KeyCode::Escape) {
             break;
         }
 
-        let controls = Controls {
-            up: is_key_down(KeyCode::Up),
-            down: is_key_down(KeyCode::Down),
-            left: is_key_down(KeyCode::Left),
-            right: is_key_down(KeyCode::Right),
-        };
+        if encounter.is_some() {
+            if is_key_pressed(KeyCode::T) {
+                encounter = None;
+            } else if let Some(active_encounter) = encounter.as_mut() {
+                active_encounter.update(get_frame_time(), is_key_pressed);
+            }
+        } else {
+            if is_key_pressed(KeyCode::B) {
+                bag_open = !bag_open;
+            }
+            if bag_open {
+                bag.handle_input();
+            } else if world.in_town() && is_key_pressed(KeyCode::C) {
+                encounter = Some(CombatEncounter::new(&bag));
+            } else {
+                let controls = Controls {
+                    up: is_key_down(KeyCode::Up),
+                    down: is_key_down(KeyCode::Down),
+                    left: is_key_down(KeyCode::Left),
+                    right: is_key_down(KeyCode::Right),
+                };
+                jo.update_facing(controls);
+                move_joe(&mut jo.rect, controls, world.obstacles());
+                for key in [KeyCode::E, KeyCode::Y, KeyCode::N] {
+                    if is_key_pressed(key) {
+                        world.interact(&mut jo.rect, &bag, key);
+                        break;
+                    }
+                }
+            }
+        }
 
-        jo.update_facing(controls);
-        move_joe(&mut jo.rect, controls, &town.obstacles);
-
-        town.draw();
-        jo.blit();
-
-        // Small control hint.
-        draw_text(
-            "Arrows: walk    Q/Esc: quit",
-            16.0,
-            WORLD_H - 16.0,
-            22.0,
-            Color::new(0.15, 0.20, 0.15, 0.85),
-        );
+        if let Some(active_encounter) = encounter.as_ref() {
+            active_encounter.draw();
+        } else {
+            world.draw();
+            jo.blit();
+            if bag_open {
+                bag.draw();
+            } else {
+                world.draw_hints(&jo.rect, &bag);
+            }
+        }
 
         next_frame().await;
     }
@@ -688,6 +759,33 @@ mod tests {
         let h = 32.0;
         let spawn_rect = Rect::new(town.spawn.x - w / 2.0, town.spawn.y - h / 2.0, w, h);
         assert!(can_stand(&spawn_rect, &town.obstacles));
+    }
+
+    #[test]
+    fn fishing_requires_current_link_and_reachable_shore_then_keeps_reward() {
+        let mut town = Town::new();
+        let mut bag = Backpack::new();
+        let shore = Rect::new(town.pond.x, town.pond.bottom() + 10.0, 24.0, 32.0);
+        let far = Rect::new(town.spawn.x, town.spawn.y, 24.0, 32.0);
+        assert!(can_stand(&shore, &town.obstacles));
+        assert!(!town.pearl_found);
+        town.fish(&shore, &bag);
+        assert!(!town.pearl_found);
+
+        bag.shift(1, 0);
+        bag.shift(1, 0);
+        town.fish(&far, &bag);
+        assert!(!town.pearl_found);
+        bag.shift(-1, 0);
+        town.fish(&shore, &bag);
+        assert!(!town.pearl_found);
+
+        bag.shift(1, 0);
+        town.fish(&shore, &bag);
+        assert!(town.pearl_found);
+        bag.shift(-1, 0);
+        town.fish(&shore, &bag);
+        assert!(town.pearl_found);
     }
 
     #[test]
