@@ -1,6 +1,6 @@
 # 8-Bit Joe
 
-The current project is the Rust town prototype, built with macroquad. The earlier Python version is preserved in [`legacy-python/`](legacy-python/) and is outdated.
+The current project is the Rust town prototype, built with macroquad. The earlier Python version is outdated and preserved on the local `legacy-python` branch.
 
 ## Run
 
@@ -16,4 +16,4 @@ To run the tests:
 cargo test
 ```
 
-The project's design direction is in [DESIGN_DIRECTION.md](DESIGN_DIRECTION.md). For the old Python project, see [legacy-python/README.md](legacy-python/README.md).
+The project's design direction is in [DESIGN_DIRECTION.md](DESIGN_DIRECTION.md). For the old Python project, see `legacy-python/README.md` on the `legacy-python` branch.
